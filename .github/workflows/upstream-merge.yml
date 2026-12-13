@@ -1,0 +1,64 @@
+# Says whether this fork's main still merges into upstream's main, before a conflict is found by hand: the open PR to
+# RustingStudio/RustingStrata is checked daily, and on demand. `git merge-tree` writes the merge in the object database
+# only, so nothing is pushed and no branch is touched. Upstream main moving is reported; a conflict fails the run.
+name: upstream merge check
+on:
+  schedule:
+    # 06:17 UTC daily: after the upstream working day in Europe, and off the hour so runs do not queue behind others.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mergeable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Every commit, so the merge base with upstream is here to compute: a shallow clone has no common ancestor.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check against upstream main
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/RustingStudio/RustingStrata.git
+          git fetch --no-tags --prune upstream main
+          base=$(git merge-base HEAD upstream/main)
+          behind=$(git rev-list --count "$base"..upstream/main)
+          head=$(git rev-parse --short HEAD)
+          echo "fork main $head, upstream main $(git rev-parse --short upstream/main), $behind upstream commits since $base"
+          {
+            echo "## Upstream merge check"
+            echo
+            echo "fork main \`$head\`, upstream main \`$(git rev-parse --short upstream/main)\`"
+            echo
+            echo "$behind upstream commits since the merge base \`$(git rev-parse --short "$base")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$behind" -eq 0 ]; then
+            echo "upstream main has not moved: nothing to check."
+            exit 0
+          fi
+          # The merge is written to the object database and thrown away; only its report is read. A conflict does not
+          # fail the command, so the report is read: the first line is the tree id, and the paths after it are the
+          # files it is in, before the `Auto-merging` and `CONFLICT` messages.
+          set +e
+          out=$(git merge-tree --write-tree --name-only HEAD upstream/main 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "$out"
+          files=$(printf '%s\n' "$out" | tail -n +2 | grep -v '^[[:space:]]*$' | grep -v '^Auto-merging' | grep -v '^CONFLICT' || true)
+          if [ "$rc" -ne 0 ] || [ -n "$files" ]; then
+            {
+              echo
+              echo "**Conflicts** with upstream main in:"
+              echo
+              printf '%s\n' "$files" | sed 's/^/- `/; s/$/`/'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::this fork's main no longer merges into upstream main: $behind commits landed upstream, and $(echo "$files" | tr '\n' ' ')conflict. Merge upstream main into the fork and resolve them, so the open PR stays mergeable."
+            exit 1
+          fi
+          {
+            echo
+            echo "Merges cleanly: no action needed."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "clean: upstream's $behind commits do not conflict with this fork's changes."
